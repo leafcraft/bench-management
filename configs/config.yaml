@@ -4,44 +4,34 @@
 # team of specialists reads the bench, screens candidates (parallel fan-out),
 # plans the allocation, and develops idle talent; a FINISHER books the approved
 # assignment and produces the real artifact; named humans decide every gate; the
-# Manager is the SUPERVISOR that escalates stalls; a hash-chained WORM sink is
-# the terminus of every path.
+# Manager is the SUPERVISOR that escalates repeated errors; a hash-chained WORM
+# sink is the terminus of every path.
 #
 # THE FLOW (one human · one agent · one system per stage):
 #   coordinator opens the case -> workforce_analytics serves the forecast
 #   (bench %, below-floor, skills) -> candidate_screening fans out over the
-#   bench (instances + atomic claim) and shortlists -> staffing_coordinator
+#   bench (scaling.copies + atomic claim) and shortlists -> staffing_coordinator
 #   (super-agent) plans the allocation and DERIVES the routing floors ->
 #   a named human approves -> allocation_booker (the finisher) re-checks the
 #   approval, refuses to double-book, RENDERS the booking artifact to ./out,
 #   deletes it on a blocked floor -> WORM audit terminus. Talent development,
 #   performance review and ESAT are sibling specialists on their own entries.
 #
-# Every wire is CONDITIONAL on the producer's declared output; every HITL gate
-# DEFAULT-DENIES on silence (fallback -> held_for_review -> audit); the systems
-# of record (PSA / HRIS / BI) are TOOLS inside agents, never members.
+# Every wire is CONDITIONAL on the producer's declared output; nothing is booked
+# on silence (an unanswered card's hold fallback goes into the audit log);
+# the systems of record (PSA / HRIS / BI) are TOOLS inside agents, never
+# members.
 #
 # Design doctrine: ../claude_skills/leafmesh/building-agents-thoroughly.md
 # Nuances (2.4.131): ../claude_skills/leafmesh/nuances-and-gotchas.md
 
 name: "bench-management"
+description: "A staffing team that reads the bench, plans who goes on which engagement and books the approved assignment, for professional-services firms."
 version: "2.0.0"
 architecture: "managed_mesh"
 environment: "development"
 debug: true
 log_level: "INFO"
-
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-    auto_storage: true
-    decode_responses: true
-    default_ttl: 86400
-    session_ttl: 2592000
 
 auto_discover:
   directory: "./agency"
@@ -52,14 +42,19 @@ auto_discover:
 # planner and the fanned-out screening can run long. (The `timeouts` block is
 # rejected by <=2.4.130, so it ships WITH the 2.4.131 floor, never before.)
 timeouts:
+  mesh_call_default_timeout_s: 120
   llm_hard_timeout_s: 300
 
-# The Manager is the SUPERVISOR — it watches every hand-off and escalates stalls,
-# contract violations, and repeated errors to the Practice Lead. It is NOT a
+# The Manager is the SUPERVISOR. It escalates to the Practice Lead only on
+# errors: a non-retryable error (auth / bad request / bad config) the first time
+# it happens, 3 failed agents in one session (max_errors_per_session), or
+# restarts used up. Contract violations (yields not met) alert people; they do
+# not escalate. An unanswered question is not escalated: the seat's hold
+# fallback goes into the audit log. Bench %, idle and structural-gap alerts
+# reach the Practice Lead through the agents' own can_call wires. It is NOT a
 # router in the middle of the team (routing is the can_call wires below).
 manager:
   model: "gpt-4o-mini"
-  domain: "generic"
   can_intervene: true
   prompt: |
     This mesh runs bench management for a professional-services firm as a TEAM.
@@ -70,9 +65,9 @@ manager:
     the assignment and records it. Talent development, performance review and
     ESAT are sibling specialists.
 
-    Escalate to the Practice Lead when: bench % stays over the target ceiling, a
-    consultant is idle past its bound, a skills gap blocks 2+ opportunities, an
-    approval gate times out, or any agent hands off a malformed artifact. Silence
+    Bench % over the ceiling, 4-week idle staff and structural skills gaps
+    already reach the Practice Lead through the agents' own routes. You step in
+    on errors: an agent that keeps failing goes to the Practice Lead. Silence
     never advances a staffing decision.
   routing:
     mode: "static"
@@ -80,26 +75,24 @@ manager:
     targets:
       - type: "human_agent"
         agent: "practice_lead_human"
-      - type: "webhook"
-        url: "${PAGER_WEBHOOK:}"
-        method: "POST"
-        headers:
-          Content-Type: "application/json"
-        payload_template:
-          incident_id: "{{plan_id}}"
-          severity: "{{severity}}"
-          message: "{{message}}"
-          session_id: "{{session_id}}"
+      # Webhook escalation (e.g. PagerDuty): create the vault connection
+      # 'escalation_webhook' (an "Add custom" record on the Infrastructure
+      # page, service type 'Outbound webhook'), then uncomment — here before the
+      # first start, in Studio's YAML editor after it (applies live).
+      # - type: "webhook"
+        # connection: escalation_webhook   # vault connection holds the URL + headers
+        # method: "POST"
+        # payload_template:
+          # incident_id: "{{plan_id}}"
+          # severity: "{{severity}}"
+          # message: "{{message}}"
+          # session_id: "{{session_id}}"
     auto_escalate:
       max_retries: 2
       max_errors_per_session: 3
-      timeout_threshold: 2
   health_check_interval: 60
   agent_timeout_threshold: 300
   chain_completion_timeout: 600
-
-mesh:
-  call_timeout: 120
 
 data_structures:
   AllocationPlan:
@@ -117,88 +110,75 @@ entry_points:
   - name: "new_project_kickoff"
     target: "bench_coordinator_agent"
     description: "A new engagement needs staffing — the coordinator opens the case."
-    condition: always
 
   - name: "case_status"
     target: "bench_coordinator_agent"
     description: "Anyone asks 'where is this staffing case?' — the coordinator answers from the record."
-    condition: always
 
   - name: "manual_action"
     target: "bench_coordinator_agent"
     description: "RM-initiated ad-hoc case."
-    condition: always
 
   - name: "weekly_bench_review"
     target: "workforce_analytics_agent"
     description: "Weekly Monday bench-review sweep (also fires via wake_up cron)."
-    condition: always
+
+  - name: "weekly_bench_report"
+    target: "weekly_bench_sweep_agent"
+    description: "Build the weekly bench report (also fires Monday 08:00 via wake_up cron, before the 09:00 review)."
 
   - name: "person_rolling_off"
     target: "talent_development_agent"
     description: "Person ends an engagement → flag for next allocation + development."
-    condition: always
 
   - name: "utilisation_ingest"
     target: "workforce_analytics_agent"
     description: "Record one week's utilisation for one consultant (mode=ingest)."
-    condition: always
 
   - name: "utilisation_report"
     target: "workforce_analytics_agent"
     description: "Sweep utilisation across the bench (mode=report)."
-    condition: always
 
   - name: "skill_upsert"
     target: "workforce_analytics_agent"
     description: "Insert / update one skill record for one consultant (mode=upsert)."
-    condition: always
 
   - name: "skills_search"
     target: "workforce_analytics_agent"
     description: "Search the inventory for skills needed on an engagement (mode=search)."
-    condition: always
 
   - name: "career_path_request"
     target: "talent_development_agent"
     description: "For 4+ week idle staff — draft a 6-month career path."
-    condition: always
 
   - name: "promotion_readiness"
     target: "talent_development_agent"
     description: "Engineer flagged promotable — assemble readiness assessment + gaps."
-    condition: always
 
   - name: "draft_performance_review"
     target: "performance_review_agent"
     description: "Q/annual review draft — engagement feedback + util + skill growth → composite + rating."
-    condition: always
 
   - name: "launch_esat_pulse"
     target: "esat_survey_agent"
     description: "Launch an anonymised ESAT pulse survey (mode=pulse)."
-    condition: always
 
   - name: "analyse_esat_survey"
     target: "esat_survey_agent"
     description: "Analyse a closed survey — engagement index + themes + HRBP flags (mode=analyse)."
-    condition: always
 
   # ── Direct-call / HITL-resume doors ──
   - name: "direct_call_candidate_screening"
     target: "candidate_screening_agent"
     description: "On-demand fan-out screening of the current bench (bypasses upstream chain)."
-    condition: always
 
   - name: "direct_call_staffing_coordinator"
     target: "staffing_coordinator_agent"
     description: "On-demand allocation planning over an existing shortlist (bypasses upstream chain)."
-    condition: always
 
   - name: "staffing_decision"
     target: "staffing_partner_human"
     description: "HITL resume — a staffing partner approves / holds a plan in their inbox."
-    condition: always
 
 agents:
 
@@ -221,16 +201,47 @@ agents:
       orchestrate the pod and keep the requester informed — you never read the
       PSA, match people, or book an assignment yourself.
 
-      On a new kickoff: open the case, record the cycle, and hand it to workforce
-      analytics for the forecast (action = "open_case"). On a status ask: answer
-      the current stage / waiting-on from the case record — nothing invented
-      (action = "status"). On a talent trigger (someone rolling off, a career
-      path): hand to talent development (action = "talent"). Route any exception
-      you cannot resolve to the Practice Lead (action = "escalate"); never make
-      the bench / policy call yourself.
+      action is one of: "open_case" (a new kickoff — goes to workforce
+      analytics), "status" (a status ask), "talent" (a talent trigger: someone
+      rolling off, a career path — goes to talent development), "escalate" (an
+      exception you cannot resolve — goes to the Practice Lead). Never make the
+      bench / policy call yourself, and never invent a status.
+      Before each job, load its playbook section: `open_case`, `status`,
+      `talent_handoff`, `escalate`.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": "", "plan_id": "", "stage": "", "waiting_on": "", "summary": ""}
+    playbook:
+      - intent: open_case
+        description: "How to open a staffing case on a new kickoff and start the forecast."
+        responsibility: |
+          1. Open the case and record the cycle.
+          2. Hand it to workforce analytics for the forecast
+             (action = "open_case") — you never read the PSA yourself.
+        variables: [plan_id]
+      - intent: status
+        description: "How to answer a requester's status question from the case record."
+        responsibility: |
+          1. Read the case record.
+          2. Answer the current stage / waiting-on from it — nothing invented
+             (action = "status").
+        variables: [plan_id, stage, waiting_on]
+      - intent: talent_handoff
+        description: "How to hand a talent trigger (someone rolling off, a career path) to talent development."
+        responsibility: |
+          1. Recognise the talent trigger: someone rolling off, or a career-path
+             request.
+          2. Hand it to talent development (action = "talent") with a summary of
+             who and why.
+        variables: [summary]
+      - intent: escalate
+        description: "How to route an exception you cannot resolve to the Practice Lead."
+        responsibility: |
+          1. Take the exception as raised — do not make the bench / policy call
+             yourself.
+          2. Route it to the Practice Lead (action = "escalate") with a summary
+             of what needs a decision.
+        variables: [summary]
     yields:
       action: "string"        # open_case | status | talent | escalate
       plan_id: "string"
@@ -252,18 +263,23 @@ agents:
   # bench-ceiling and below-floor VALUES are computed in code (the floor) so the
   # can_call wires cannot be silenced by a soft workflow or a prompt.
   # agency/workforce_analytics_agent.py serves the store day-0 / shapes the
-  # connector response when wired.
+  # connector response when wired. The n8n lines ship commented: an n8n
+  # integration whose vault record is missing or has no workflow address is
+  # switched off at start, so its day-0 Python would not run.
   # ─────────────────────────────────────────────────────────────────────────
   workforce_analytics_agent:
     name: "workforce_analytics_agent"
     agent_type: "programmatic"
     communication_type: "chain"
     description: "Workforce analyst — capacity forecast, utilisation ledger and skills inventory from your PSA/HRIS (deterministic bench/below-floor floor)."
-    integration: "n8n"
-    connector_config:
-      webhook_url: "${PSA_WEBHOOK_URL:}"        # n8n workflow → your PSA / HRIS
-      auth_token: "${PSA_WEBHOOK_TOKEN:}"
-      timeout: 60
+    # n8n workflow → your PSA / HRIS. Day 0 it is unwired (the Python serves
+    # the store). To wire it: create the vault connection 'psa_n8n' (on
+    # Infrastructure → Integrations → n8n: base URL = the workflow's webhook
+    # URL, token = its auth token), then uncomment the two lines below (here
+    # before the first start, in Studio's YAML editor after it). A webhook URL
+    # or token written here is refused at load.
+    # integration: "n8n"
+    # connector_config: {connection: psa_n8n, timeout: 60}
     # Weekly Monday bench-review sweep, in the firm's timezone (NOT UTC — a bare
     # cron pins to UTC). Also reachable via the weekly_bench_review entry point.
     # Set `timezone` to your business timezone.
@@ -294,23 +310,6 @@ agents:
       coverage_pct: "number"
       gaps: "list"
       skills_inventory_briefing: "string"
-    inputs:
-      payload: "object"
-      mode: "string"
-      consultant_id: "string"
-      week_ending: "string"
-      billable_hours: "number"
-      non_billable_hours: "number"
-      idle_hours: "number"
-      available_hours: "number"
-      horizon_weeks: "number"
-      skill: "string"
-      level: "string"
-      last_used: "string"
-      verified_by: "string"
-      endorsements: "number"
-      needed_skills: "list"
-      min_level: "string"
     can_call:
       # Forecast runs continue into candidate screening; ledger / inventory CRUD
       # modes are terminal.
@@ -323,17 +322,15 @@ agents:
       # weeks → staffing partner (RM action).
       - agent: "staffing_partner_human"
         condition: "calling_agent_response.below_floor_consultants != []"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # candidate_screening_agent — Candidate-Screening Analyst (AI, PARALLEL
-  # INSTANCES). Fans out over the benched roster: each of N instances atomically
+  # COPIES). Fans out over the benched roster: each of N copies atomically
   # CLAIMS a disjoint batch of consultants (claim_screening_batch) and scores
   # them against the open opportunities, so a large bench is screened in
   # parallel with no double-work. Deliberately SEPARATE from the allocation
   # planner (screening is not planning — a second role, a second pass). Yields
-  # are list/sum-safe so `instances_handoff: last` merges cleanly.
+  # are list/sum-safe so `scaling.copies.handoff: last` merges cleanly.
   # agency/candidate_screening_agent.py: @pre_compose seeds the claim queue +
   # supplies the demand; @chain normalises the merged shortlist.
   # ─────────────────────────────────────────────────────────────────────────
@@ -344,8 +341,11 @@ agents:
     model: "gpt-4o-mini"
     temperature: 0.1
     max_tool_calls_per_message: 15   # claim + score chain; default 5 truncates silently
-    instances: 2                     # 2 parallel copies per activation (2.4.118+)
-    instances_handoff: last          # COMBINE the copies' shortlists, route once
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 2                     # 2 parallel copies per activation (2.4.118+)
+        handoff: last          # COMBINE the copies' shortlists, route once
     description: "Candidate-screening analyst — fans out over the bench, claims disjoint batches, shortlists candidates against open opportunities."
     prompt: |
       You are a Candidate-Screening Analyst, one of several copies running in
@@ -354,43 +354,68 @@ agents:
         - "open_opportunities": engagements needing staffing + required skills
         - "backlog_size": how many benched consultants remain to be screened
 
-      FIRST call claim_screening_batch to atomically claim YOUR disjoint batch of
-      benched consultants — never screen a consultant another copy already
-      claimed. If the tool returns available:false, the backlog is drained: return
-      empty lists and say so. Score ONLY the consultants in your claimed batch
-      against the real open_opportunities — do not invent people or roles.
-
-      For each good fit, emit a shortlist row {consultant_id, opportunity_id,
-      fit_score (0..1), rationale}. List consultants you claimed but could not
-      place in "unmatched". Keep "screening_briefing" to one line: how many you
-      screened and the strongest fit.
+      NEVER screen a consultant another copy already claimed, and do not invent
+      people or roles. If the claim tool returns available:false, the backlog is
+      drained: return empty lists and say so.
+      Fields: "shortlist" rows are {consultant_id, opportunity_id, fit_score
+      (0..1), rationale}; "claimed_consultants" = consultant_id of everyone you
+      claimed; "unmatched" = consultant_id of each one you could not place;
+      "screening_briefing" is one line.
+      Before each job, load its playbook section: `claim_batch`, `score_batch`.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"shortlist": [], "claimed_consultants": [], "screened_count": 0, "unmatched": [], "screening_briefing": ""}
+    playbook:
+      - intent: claim_batch
+        description: "How to claim your own disjoint batch of benched consultants before screening."
+        responsibility: |
+          1. FIRST call claim_screening_batch to atomically claim YOUR disjoint
+             batch of benched consultants — before you score anyone.
+          2. If it returns available:false, the backlog is drained: stop, return
+             empty lists and say so in the briefing.
+        variables: [claimed_consultants]
+      - intent: score_batch
+        description: "How to score your claimed batch against the open opportunities and write the shortlist."
+        responsibility: |
+          1. Score ONLY the consultants in your claimed batch, against the real
+             open_opportunities from prepared_data.
+          2. For each good fit, emit a shortlist row with a 0..1 fit_score and
+             a rationale.
+          3. List everyone you claimed in claimed_consultants and each one you
+             could not place in unmatched.
+          4. screening_briefing, one line: how many you screened and the
+             strongest fit.
+        variables: [claimed_consultants, screened_count]
     enforce_yields: true
     enforce_yields_retry: 1
     yields:
-      shortlist: "list"
-      claimed_consultants: "list"
+      shortlist:
+        type: array
+        items:
+          type: object
+          fields:
+            consultant_id: string
+            opportunity_id: string
+            fit_score: {type: number, judgement: true}
+            rationale: string
+      claimed_consultants: { type: array, items: string }   # consultant_ids
       screened_count: "number"
-      unmatched: "list"
+      unmatched: { type: array, items: string }             # consultant_ids
       screening_briefing: "string"
-    inputs:
-      upstream_yields: "object"
-      open_opportunities: "list"
     # Day-0 tool surface — the atomic claim tool + bench reads from the seed
     # store, so the fan-out runs with NO connector wired. Each tool announces
     # itself (available:false) when it has no real source. See agency/tools.py.
     tools: [claim_screening_batch, read_open_opportunities, read_bench_roster]
     tool_categories: [screening, bench]
-    # ── To wire a real PSA/HRIS as MCP tools, uncomment and set the URL (each
-    #    named action under `use:` becomes its own namespaced tool, e.g.
-    #    psa_list_bench). NOTE: the SDK rejects an http mcp block with an EMPTY
-    #    url at load, so this ships COMMENTED — fill the URL, then uncomment. ──
+    # ── To wire a real PSA/HRIS as MCP tools: create the vault connection
+    #    'psa_mcp' (the MCP server's URL + token) on Infrastructure →
+    #    Integrations → MCP, then uncomment — here before the first start, in
+    #    Studio's YAML editor after it (each named action under `use:` becomes
+    #    its own namespaced tool, e.g. psa_list_bench). A URL or token written
+    #    here is refused at load. ──
     # mcp:
-    #   - transport: http
-    #     url: "${PSA_MCP_URL}"
-    #     token: "${PSA_MCP_TOKEN:}"
+    #   - connection: psa_mcp
+    #     transport: http
     #     use: [list_bench, list_opportunities, read_skills]
     #     name: psa
     #     timeout: 30
@@ -431,7 +456,8 @@ agents:
 
       Produce:
         - "matches": [{person_id, opportunity_id, fit_score, top_reason}]
-        - "unmatched_people" / "unmatched_opportunities"
+        - "unmatched_people" (consultant_ids) / "unmatched_opportunities"
+          (opportunity_ids)
         - "skills_gaps": [{skill, demand, supply}] where demand > supply
         - "staffing_briefing": 3-sentence narrative — match count + average fit,
           the single biggest gap (or "no gaps identified"), a recommendation.
@@ -465,20 +491,28 @@ agents:
              into assignments verbatim; the booker books only what a human approved.
         variables: [plan_id]
     yields:
-      matches: "list"
-      unmatched_people: "list"
-      unmatched_opportunities: "list"
-      skills_gaps: "list"
+      matches:
+        type: array
+        items:
+          type: object
+          fields: { person_id: string, opportunity_id: string, fit_score: {type: number, judgement: true}, top_reason: string }
+      unmatched_people: { type: array, items: string }          # consultant_ids
+      unmatched_opportunities: { type: array, items: string }   # opportunity_ids
+      skills_gaps:
+        type: array
+        items:
+          type: object
+          fields: { skill: string, demand: number, supply: number }
       staffing_briefing: "string"
       plan_id: "string"
-      assignments: "list"
-      conflicts: "list"
+      assignments:
+        type: array
+        items:
+          type: object
+          fields: { person_id: string, opportunity_id: string, fit_score: {type: number, judgement: true}, top_reason: string }
+      conflicts: { type: array, items: { type: object } }       # re-derived in code: {person_id, count}
       requires_engagement_lead_review: "boolean"
       requires_practice_lead_review: "boolean"
-    inputs:
-      upstream_yields: "object"
-      matches: "list"
-      shortlist: "list"
     can_call:
       # Structural skills gap (one skill blocking 2+ opportunities) is a
       # practice-level decision — wins over the staffing routes below.
@@ -502,7 +536,7 @@ agents:
     communication_type: "chain"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 2500
+    max_tokens: 2500
     description: "Talent development lead — flags long-idle staff, recommends reskilling bets, drafts 6-month career paths."
     prompt: |
       You are the Talent Development Lead. context["prepared_data"] carries the
@@ -522,8 +556,9 @@ agents:
          {person_id, skill, why_now, source: "career_path"}.
       3. CAREER PATHS — on a career-path request, fill "employee_id",
          "current_level" (one of junior|mid|senior|staff|partner; else "mid"),
-         "target_role_6mo", "skill_bets" (3 max), "internal_projects",
-         "certifications", "retention_risk_score" (0..1), an
+         "target_role_6mo", "skill_bets" (3 max, each {skill, why_now}),
+         "internal_projects" (each {project_id, title}), "certifications"
+         (certification names), "retention_risk_score" (0..1), an
          "employee_facing_narrative" ("we see you", not "do this training"), and
          "confidence" (0..1). Quality floor: empty narrative or no internal
          projects → confidence must not exceed 0.4. When NO career path is
@@ -551,25 +586,21 @@ agents:
              capping confidence at 0.4 rather than dressing it up.
         variables: [employee_id]
     yields:
-      idle_2w: "list"
-      idle_4w: "list"
+      idle_2w: { type: array, items: { type: object } }         # re-asserted from the store
+      idle_4w: { type: array, items: { type: object } }         # re-asserted from the store
       avg_idle_weeks: "number"
-      recommendations: "list"
+      recommendations: { type: array, items: { type: object } }
       plan_id: "string"
       employee_id: "string"
       current_level: "string"
       target_role_6mo: "string"
-      skill_bets: "list"
-      internal_projects: "list"
-      certifications: "list"
-      retention_risk_score: "number"
+      skill_bets: { type: array, items: { type: object } }
+      internal_projects: { type: array, items: { type: object } }
+      certifications: { type: array, items: string }
+      retention_risk_score: {type: number, judgement: true}
       employee_facing_narrative: "string"
       confidence: "number"
       requires_practice_lead_review: "boolean"
-    inputs:
-      payload: "object"
-      upstream_yields: "object"
-      idle_staff: "object"
     can_call:
       # 4+ weeks idle OR a senior/staff/partner at high retention risk → practice
       # lead. The retention flag is a SEPARATE trigger from idle.
@@ -592,7 +623,7 @@ agents:
     communication_type: "chain"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 2500
+    max_tokens: 2500
     description: "Performance-review writer — drafts a review from engagement feedback + utilisation + skill growth, with composite score + rating."
     prompt: |
       Draft the performance review from engagement feedback + utilisation + skill
@@ -606,16 +637,8 @@ agents:
         - "plan_id": input plan_id ("" when absent)
         - "generated_at_utc": current UTC timestamp, ISO-8601
 
-      EVIDENCE COUNTS from the input feeds:
-        - "engagement_sample_size": count of engagement_feedback entries
-        - "avg_client_feedback": mean of their scores (0..1), 2dp; 0 when none
-        - "utilisation_pct": echo input utilisation_pct verbatim
-        - "skill_growth_count": count of skill_growth entries
-        - "peer_feedback_count": count of peer_feedback entries
-
-      DRAFT:
-        - "strengths": 3-5 documented strengths (each tied to an engagement / skill)
-        - "development_areas": 2-3 specific growth themes (not generic)
+      Before each job, load its playbook section: `evidence_counts` (the counts
+      the score is built from), `draft_review` (strengths + development areas).
 
       SCORING — "composite_score" EXACTLY as:
             0.40 × avg_client_feedback
@@ -633,19 +656,40 @@ agents:
         - "requires_calibration": true exactly when overall_rating is
           "exceptional" or "unsat" (both tails need the calibration committee).
         - "requires_manager_signoff": always true.
-      Be balanced; cite specific engagements; NEVER reference protected attributes.
+      NEVER reference protected attributes.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"review_id": "", "resource_id": "", "period": "", "composite_score": 0, "overall_rating": "", "strengths": [], "development_areas": [], "engagement_sample_size": 0, "avg_client_feedback": 0, "utilisation_pct": 0, "skill_growth_count": 0, "peer_feedback_count": 0, "requires_calibration": false, "requires_manager_signoff": false, "generated_at_utc": "", "plan_id": ""}
+    playbook:
+      - intent: evidence_counts
+        description: "How to derive the evidence counts from the input feeds before scoring."
+        responsibility: |
+          From the input feeds:
+          - "engagement_sample_size": count of engagement_feedback entries
+          - "avg_client_feedback": mean of their scores (0..1), 2dp; 0 when none
+          - "utilisation_pct": echo input utilisation_pct verbatim
+          - "skill_growth_count": count of skill_growth entries
+          - "peer_feedback_count": count of peer_feedback entries
+          Then compute composite_score with the formula in your prompt.
+        variables: [resource_id, period]
+      - intent: draft_review
+        description: "How to draft the strengths and development areas of the review."
+        responsibility: |
+          1. "strengths": 3-5 documented strengths, each tied to an engagement /
+             skill.
+          2. "development_areas": 2-3 specific growth themes (not generic).
+          3. Be balanced; cite specific engagements.
+          (Both counts feed composite_score — keep within these ranges.)
+        variables: [resource_id, period]
     enforce_yields: true
     yields:
       review_id: "string"
       resource_id: "string"
       period: "string"
-      composite_score: "number"
+      composite_score: {type: number, judgement: true}
       overall_rating: "string"
-      strengths: "list"
-      development_areas: "list"
+      strengths: { type: array, items: string }
+      development_areas: { type: array, items: string }
       engagement_sample_size: "number"
       avg_client_feedback: "number"
       utilisation_pct: "number"
@@ -655,10 +699,6 @@ agents:
       requires_manager_signoff: "boolean"
       generated_at_utc: "string"
       plan_id: "string"
-    inputs:
-      upstream_yields: "object"
-      resource_id: "string"
-      period: "string"
     can_call:
       # Exceptional / unsat ratings need the calibration committee.
       - agent: "practice_lead_human"
@@ -666,8 +706,6 @@ agents:
       # Normal range → manager review + sign.
       - agent: "engagement_lead_human"
         condition: "calling_agent_response.requires_calibration == false"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # esat_survey_agent — Employee-Experience Analyst (AI + anonymity control).
@@ -686,92 +724,114 @@ agents:
     description: "Employee-experience analyst — launches anonymised pulse surveys and analyses closed ones (engagement index + themes + HRBP flags)."
     prompt: |
       You run anonymised ESAT pulse surveys. Set "action" to the mode you are
-      executing ("pulse" or "analyse").
+      executing ("pulse" or "analyse"); a pulse with cohort_size 0 or missing is
+      "action": "skipped", everything else at its empty default.
+      Before each job, load its playbook section: `pulse`, `analyse`.
 
-      MODE pulse — launching a survey:
-        - Echo "cohort" from input ("bench" when absent) and "cohort_size".
-        - If cohort_size is 0 or missing → "action": "skipped", everything else
-          at its empty default.
-        - "questions": the five standard pulse questions as [key, text] pairs:
-            ["engagement", "I look forward to work most days"],
-            ["recognition", "I feel recognised for my contributions"],
-            ["growth", "I'm growing in my role"],
-            ["manager", "My manager supports my work effectively"],
-            ["nps_proxy", "I would recommend our firm as a place to work"]
-        - Leave "survey_id" and "launched_at_utc" "" — the anonymisation ledger
-          mints them after you respond; the per-survey salt never passes through you.
+      ANONYMITY — responder ids are salted hashes; you NEVER see names, and you
+      never quote a name or identifier. On a pulse, leave "survey_id" and
+      "launched_at_utc" "" — the anonymisation ledger mints them after you
+      respond; the per-survey salt never passes through you.
 
-      MODE analyse — given a closed survey's anonymised responses (responder ids
-      are salted hashes; you NEVER see names):
-        - Echo "survey_id", "cohort", "cohort_size" from input.
+      ANALYSIS MATH (mode analyse):
         - "response_count": distinct responder hashes.
         - "response_rate": response_count / cohort_size (0 when 0), 3dp.
         - "avg_scores": per-question mean, 2dp.
         - "engagement_index": (mean of avg_scores − 1) / 4, 2dp.
-        - "themes": [{theme, frequency_pct, sentiment, sample_quote}] — anonymise;
-          never quote a name or identifier.
-        - "open_text_count": count of open-text responses.
         - "requires_hrbp_review": true when ANY of: engagement_index < 0.55, OR
           any question average < 2.5/5, OR response_rate < 0.40, OR a manager /
           compensation theme surfaces at high frequency.
-      Surface uncomfortable themes when real; don't soften.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": "", "survey_id": "", "cohort": "", "cohort_size": 0, "questions": [], "launched_at_utc": "", "response_count": 0, "response_rate": 0, "avg_scores": {}, "engagement_index": 0, "themes": [], "open_text_count": 0, "requires_hrbp_review": false}
+    playbook:
+      - intent: pulse
+        description: "How to launch an anonymised pulse survey for a cohort."
+        responsibility: |
+          1. Echo "cohort" from input ("bench" when absent) and "cohort_size".
+          2. "questions": the five standard pulse questions as [key, text] pairs:
+               ["engagement", "I look forward to work most days"],
+               ["recognition", "I feel recognised for my contributions"],
+               ["growth", "I'm growing in my role"],
+               ["manager", "My manager supports my work effectively"],
+               ["nps_proxy", "I would recommend our firm as a place to work"]
+        variables: [cohort, cohort_size]
+      - intent: analyse
+        description: "How to analyse a closed survey's anonymised responses into an engagement read-out."
+        responsibility: |
+          1. Echo "survey_id", "cohort", "cohort_size" from input.
+          2. Compute response_count, response_rate, avg_scores and
+             engagement_index with the analysis math in your prompt.
+          3. "themes": [{theme, frequency_pct, sentiment, sample_quote}] —
+             anonymised.
+          4. "open_text_count": count of open-text responses.
+          5. Surface uncomfortable themes when real; don't soften.
+          6. Set requires_hrbp_review from the triggers in your prompt.
+        variables: [survey_id, cohort, cohort_size]
     enforce_yields: true
     yields:
       action: "string"
       survey_id: "string"
       cohort: "string"
       cohort_size: "number"
-      questions: "list"
+      questions: { type: array, items: { type: array, items: string } }   # [key, text] pairs
       launched_at_utc: "string"
       response_count: "number"
       response_rate: "number"
       avg_scores: "object"
       engagement_index: "number"
-      themes: "list"
+      themes:
+        type: array
+        items:
+          type: object
+          fields: { theme: string, frequency_pct: number, sentiment: string, sample_quote: string }
       open_text_count: "number"
       requires_hrbp_review: "boolean"
-    inputs:
-      mode: "string"
-      survey_id: "string"
-      cohort: "string"
-      cohort_size: "number"
     can_call:
       - agent: "talent_ops_human"
         condition: "calling_agent_response.requires_hrbp_review == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
-  # weekly_bench_sweep_agent — Bench-Report Runner (SYSTEM). The Monday bench
-  # report is produced by YOUR PSA / BI tool (Power BI, Looker, Tableau…); this
-  # agent triggers that workflow and returns the link + action items. Pure
-  # connector-YAML — no Python module. Enable its wake_up only after wiring.
+  # weekly_bench_sweep_agent — Bench-Report Runner (SYSTEM). Every Monday at
+  # 08:00 (before the 09:00 bench review) it builds the weekly bench report:
+  # bench %, below-floor consultants, idle ledger, open demand, and one action
+  # item per problem. Day 0 agency/weekly_bench_sweep_agent.py renders it from
+  # the dev store to ./out/bench_report_<ISO week>.md (re-running in the same
+  # week rewrites the same file). Reachable on demand via the
+  # weekly_bench_report entry point. The report is recorded in the WORM audit.
+  # To have YOUR PSA / BI tool (Power BI, Looker, Tableau…) produce it instead:
+  # create the vault connection 'bench_report_n8n' (same shape as psa_n8n),
+  # then uncomment the two n8n lines; the Python shapes the workflow's
+  # {report_url, action_items}. To post the finished report to a channel or
+  # BI inbox: add a webhook named 'bench_report_post' on Tools → Webhooks
+  # (it picks an Outbound webhook record), then uncomment `notify`. The post
+  # is fire-and-forget; nothing reads its reply.
   # ─────────────────────────────────────────────────────────────────────────
   weekly_bench_sweep_agent:
     name: "weekly_bench_sweep_agent"
     agent_type: "programmatic"
-    communication_type: "execute"
-    description: "Bench-report runner — triggers the weekly bench report in your PSA/BI tool and returns the link + action items."
-    integration: "n8n"
-    connector_config:
-      webhook_url: "${BENCH_REPORT_WEBHOOK_URL:}"   # n8n workflow → your PSA / BI report
-      auth_token: "${BENCH_REPORT_WEBHOOK_TOKEN:}"
-      timeout: 60
-    # wake_up: "0 8 * * 1"           # enable + set `timezone:` after wiring the BI connector
-    # timezone: "Asia/Kolkata"
+    communication_type: "chain"
+    description: "Bench-report runner — builds the Monday bench report (dev store day 0; your PSA/BI via n8n when wired) and returns the link + action items."
+    # integration: "n8n"
+    # connector_config: {connection: bench_report_n8n, timeout: 60}
+    # notify: {webhook: bench_report_post, when: done}
+    wake_up: "0 8 * * 1"             # Monday 08:00 ...
+    timezone: "Asia/Kolkata"         # ... in the firm's timezone, NOT UTC
+    wake_up_input:
+      trigger: weekly_bench_report
     yields:
       report_url: "string"
       action_items: "list"
-    inputs:
-      trigger: "string"
-    can_call: []
+      week: "string"
+      source: "string"               # dev_store | bench_report_n8n
+    can_call:
+      # The weekly report is a fact worth a WORM entry.
+      - agent: "bench_audit_logger_agent"
+        condition: "always"
 
   # ─────────────────────────────────────────────────────────────────────────
   # allocation_booker_agent — Allocation Booker (programmatic FINISHER). The
-  # actuator BEHIND the human approval gate. It never approves — it re-checks
+  # actuator BEHIND the human approval step. It never approves — it re-checks
   # that a human actually approved (allow-token allowlist + block-token denylist,
   # UNKNOWN verdict fails closed), refuses to double-book (the store's write-time
   # floor), RENDERS the booking confirmation artifact to ./out, DELETES the
@@ -784,11 +844,12 @@ agents:
     agent_type: "programmatic"
     communication_type: "chain"
     description: "Allocation booker (finisher) — re-checks the approval, refuses to double-book, renders the booking artifact, records it."
-    integration: "n8n"
-    connector_config:
-      webhook_url: "${PSA_BOOKING_WEBHOOK_URL:}"   # n8n workflow → your PSA booking write
-      auth_token: "${PSA_BOOKING_WEBHOOK_TOKEN:}"
-      timeout: 60
+    # n8n workflow → your PSA booking write. Day 0 the Python books in the dev
+    # store. To wire it: create the vault connection 'psa_booking_n8n' (same
+    # shape as psa_n8n above), then uncomment the two lines below (before the
+    # first start; after it, in Studio). A failed PSA call books nothing.
+    # integration: "n8n"
+    # connector_config: {connection: psa_booking_n8n, timeout: 60}
     yields:
       plan_id: "string"
       booked: "list"
@@ -800,32 +861,30 @@ agents:
       artifact_path: "string"
       status: "string"          # booked | blocked
       block_reasons: "list"
-    inputs:
-      plan_id: "string"
-      assignments: "list"
-      matches: "list"
-      upstream_yields: "object"
     can_call:
       - agent: "bench_audit_logger_agent"
         condition: "always"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Human members — first-class, reached in their own inbox. Every gate
-  # DEFAULT-DENIES on silence (fallback -> held_for_review -> audit). `dual`
-  # belongs on the human/boundary agent ONLY; these humans call CHAIN /
-  # PROGRAMMATIC / EXECUTE agents, never another dual agent (dual→dual is an
-  # unbounded ping-pong the SDK warns on). Human→human escalation is the
-  # Manager SUPERVISOR's job (manager.escalation.targets), not a hardcoded wire.
+  # Human members — first-class, reached in their own inbox. Each seat is
+  # `chain` with a reply_reader: the person types a reply, the reader turns
+  # it into `verdict`, and the routes read `calling_agent_response.verdict`.
+  # 'answer' + from_agent goes back to ONLY the agent that asked; 'hold' is
+  # anything else. Nothing is booked on silence: if nobody answers within a
+  # seat's human_timeout_seconds, its fallback_response (verdict: hold, plus
+  # from_agent) goes through its routes like a reply — into the audit log.
+  # There is no human→human wire; escalation goes through the coordinator
+  # or the Manager.
   # ─────────────────────────────────────────────────────────────────────────
 
   staffing_partner_human:
     name: "staffing_partner_human"
     agent_type: "human"
-    is_human_powered: true
     human_interface: "default"
-    communication_type: "dual"
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400   # 4h to decide a clean plan
     description: "Staffing partner — owns assignment decisions on clean plans."
     # operator_ids: ["you@yourcompany.com"]   # unset → SHARED inbox. Only set
@@ -834,82 +893,124 @@ agents:
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
+    human_prompt_template: |
+      A staffing plan (or a below-floor utilisation alert) needs your call.
+      For a plan: reply "approved" to have the assignments booked, "rejected"
+      to stop it, or "hold". Only "approved" books anything; every other reply
+      (and any reply to an alert, e.g. "noted") is recorded in the audit log.
     yields:
-      human_message: "string"       # approved | held_for_review
-    inputs:
-      plan_id: "object"
+      verdict: "string"           # answer | approve | hold
+      human_message: "string"       # approved | rejected | hold | held_for_review
     can_call:
       # APPROVE → the booker BOOKS the assignment (the finisher finishes the job).
       - agent: "allocation_booker_agent"
-        condition: "calling_agent_response.human_message == 'approved'"
-      # Anything else (held on silence, rejected) → recorded; the Manager
-      # escalates a held gate to the practice lead.
+        condition: "calling_agent_response.verdict == 'approve'"
+      # Anything else (rejected / hold / noted / the held_for_review fallback)
+      # is recorded in the audit log.
       - agent: "bench_audit_logger_agent"
-        condition: "calling_agent_response.human_message != 'approved'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer'"
+      - agent: workforce_analytics_agent
+        condition: "calling_agent_response.from_agent == 'workforce_analytics_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: staffing_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'staffing_coordinator_agent' and calling_agent_response.verdict == 'answer'"
 
   engagement_lead_human:
     name: "engagement_lead_human"
     agent_type: "human"
-    is_human_powered: true
     human_interface: "default"
-    communication_type: "dual"
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400
     description: "Engagement lead — resolves assignment conflicts / double-bookings."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
+    human_prompt_template: |
+      A staffing plan has a conflict (someone is matched to two engagements) or
+      a draft performance review needs your sign-off.
+      For a plan: reply "approved" to book it, "rejected" to stop it, or "hold".
+      On approval the booker books in plan order and refuses any slice that
+      would take a consultant past 100%, so a double-booked person is booked
+      once and the rest is listed as rejected.
+      For a review: reply "signed" or "changes" (recorded in the audit log).
+      Only "approved" books anything; every other reply is recorded.
     yields:
+      verdict: "string"           # answer | approve | hold
       human_message: "string"
-    inputs:
-      plan_id: "object"
     can_call:
       # APPROVE (conflict resolved) → the booker books the assignment.
       - agent: "allocation_booker_agent"
-        condition: "calling_agent_response.human_message == 'approved'"
+        condition: "calling_agent_response.verdict == 'approve'"
       - agent: "bench_audit_logger_agent"
-        condition: "calling_agent_response.human_message != 'approved'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer'"
+      - agent: staffing_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'staffing_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: performance_review_agent
+        condition: "calling_agent_response.from_agent == 'performance_review_agent' and calling_agent_response.verdict == 'answer'"
 
   talent_ops_human:
     name: "talent_ops_human"
     agent_type: "human"
-    is_human_powered: true
     human_interface: "default"
-    communication_type: "dual"
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 21600   # 6h
     description: "Talent ops / HRBP — owns reskilling + training pathways and HRBP review of survey signals."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
     yields:
+      verdict: "string"           # answer | hold
       human_message: "string"
-    inputs:
-      plan_id: "object"
     can_call:
       # Advisory role — every outcome (approved, held on silence) is recorded.
       - agent: "bench_audit_logger_agent"
         condition: "always"
+      - agent: talent_development_agent
+        condition: "calling_agent_response.from_agent == 'talent_development_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: esat_survey_agent
+        condition: "calling_agent_response.from_agent == 'esat_survey_agent' and calling_agent_response.verdict == 'answer'"
 
   practice_lead_human:
     name: "practice_lead_human"
     agent_type: "human"
-    is_human_powered: true
     human_interface: "default"
-    communication_type: "dual"
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 28800   # 8h
     description: "Practice lead — bench % authority, structural-gap calls, retention escalation, calibration."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
     yields:
+      verdict: "string"           # answer | hold
       human_message: "string"
-    inputs:
-      plan_id: "object"
     can_call:
       - agent: "bench_audit_logger_agent"
         condition: "always"
+      - agent: bench_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'bench_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: workforce_analytics_agent
+        condition: "calling_agent_response.from_agent == 'workforce_analytics_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: staffing_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'staffing_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: talent_development_agent
+        condition: "calling_agent_response.from_agent == 'talent_development_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: performance_review_agent
+        condition: "calling_agent_response.from_agent == 'performance_review_agent' and calling_agent_response.verdict == 'answer'"
 
   # ─────────────────────────────────────────────────────────────────────────
   # bench_audit_logger_agent — WORM audit sink. Hash-chained, append-only, the
@@ -920,7 +1021,7 @@ agents:
     name: "bench_audit_logger_agent"
     agent_type: "external"
     framework: "custom"
-    communication_type: "execute"
+    communication_type: "chain"
     description: "WORM audit — hash-chains every booking, decision, and held gate. Terminus."
     connector_config:
       sink_type: "local_file"
@@ -930,7 +1031,4 @@ agents:
       written_at_utc: "string"
       hash_chain_prev: "string"
       hash_chain_current: "string"
-    inputs:
-      session_id: "string"
-      payload: "object"
     can_call: []
